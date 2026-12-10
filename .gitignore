@@ -1,0 +1,5 @@
+# 私有凭据与通道配置，禁止入库
+references/credentials.json
+references/notify-channel.md
+# 运行临时产物
+*.log
