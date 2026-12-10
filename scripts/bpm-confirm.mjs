@@ -13,7 +13,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LARK = process.env.LARK_CLI ||
   path.join(process.env.HOME || process.env.USERPROFILE || '',
     '.workbuddy/binaries/node/cli-connector-packages/node_modules/@larksuite/cli/bin/lark-cli.exe');
-const SELF_OPEN_ID = 'ou_554abe5c7d08b5f31ff765d48d23ae1e'; // 李镔洛
+/** 运行时解析本人 open_id：优先 notify-channel.md 内配置（每人自填），占位/缺失时走 lark-cli whoami */
+let _selfOpenId = null;
+export function resolveSelfOpenId() {
+  if (_selfOpenId) return _selfOpenId;
+  try {
+    const md = fs.readFileSync(path.join(__dirname, '..', 'references', 'notify-channel.md'), 'utf8');
+    const cfg = (md.match(/本人 open_id：`([^`]+)`/) || [])[1];
+    if (cfg && /^ou_[0-9a-f]{32}$/.test(cfg) && !cfg.includes('PLACEHOLDER')) { _selfOpenId = cfg; return _selfOpenId; }
+  } catch { /* 配置缺失走 whoami */ }
+  const out = execFileSync(LARK, ['whoami', '--json'], { encoding: 'utf8', timeout: 30000 });
+  const m = out.match(/ou_[0-9a-f]{32}/);
+  if (!m) throw new Error('无法解析本人 open_id：notify-channel.md 未配置且 lark-cli whoami 失败');
+  _selfOpenId = m[0];
+  return _selfOpenId;
+}
 
 /** 解析 notify-channel.md 配置（chat_id + webhook），解析失败抛错 */
 export function readNotifyConfig() {
@@ -29,7 +43,7 @@ export function readNotifyConfig() {
 export async function pushWebhook(webhook, text) {
   const payload = {
     msg_type: 'text',
-    content: { text: `<at user_id="${SELF_OPEN_ID}"></at>${text}` }
+    content: { text: `<at user_id="${resolveSelfOpenId()}"></at>${text}` }
   };
   const r = await fetch(webhook, {
     method: 'POST',
@@ -51,6 +65,7 @@ export function listGroupMessages(chatId, pageSize = 10) {
     position: Number(m.message_position || 0),
     createTime: m.create_time,
     senderType: m.sender?.sender_type || '',
+    senderId: m.sender?.id || m.sender?.sender_id || '',
     senderName: m.sender?.name || '',
     text: m.msg_type === 'text' ? (m.content || '').trim() : ''
   }));
@@ -61,7 +76,7 @@ export function listGroupMessages(chatId, pageSize = 10) {
  * 1) saveDraft 暂存（此步幂等，失败即止）
  * 2) webhook 推送草稿摘要 + @本人（无 webhook 则返回兜底提示，不轮询）
  * 3) 发送后取阈值（机器人最新一条的 position）
- * 4) 轮询：只看阈值之后 sender=李镔洛 的文本
+ * 4) 轮询：只看阈值之后本人（open_id 运行时解析）回复的文本
  *    - 精确「确认」→ 返回 {confirmed:true}
  *    - 「修改 ...」→ 返回 {confirmed:false, feedback}
  *    - 超时 → 返回 {confirmed:false, timeout:true}（草稿保持暂存，绝不 submit）
@@ -105,7 +120,8 @@ export async function requestConfirmation(opts) {
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, pollIntervalSec * 1000));
     const msgs = listGroupMessages(chatId, 20);
-    const replies = msgs.filter(m => m.position > threshold && m.senderName === '李镔洛' && m.text);
+    const selfId = resolveSelfOpenId();
+    const replies = msgs.filter(m => m.position > threshold && m.text && (m.senderId === selfId || (m.senderType === 'user' && !m.senderId)));
     for (const m of replies) {
       if (m.text === '确认') return { confirmed: true, replyAt: m.createTime, saved };
       if (m.text.startsWith('修改')) return { confirmed: false, feedback: m.text, saved };
