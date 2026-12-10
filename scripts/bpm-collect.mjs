@@ -220,7 +220,27 @@ export function collectWorkbuddy(dateFrom, dateTo) {
   return out;
 }
 
-/* ---------- 主入口 ---------- */
+/* ---------- CLI 入口（1.1.0 新增） ---------- */
+
+// 用法：node bpm-collect.mjs <from> <to> [out.json]
+// 直接输出 JSON（materials+errors）；指定 out.json 则写文件
+import { fileURLToPath as _f2p } from 'node:url';
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(_f2p(import.meta.url))) {
+  const [from, to, outPath] = process.argv.slice(2);
+  if (!from || !to) {
+    console.error('用法: node bpm-collect.mjs <from YYYY-MM-DD> <to YYYY-MM-DD> [out.json]');
+    process.exit(2);
+  }
+  const { materials, errors } = collectAll(from, to, m => console.error(m));
+  const json = JSON.stringify({ materials, errors }, null, 1);
+  if (outPath) {
+    fs.writeFileSync(outPath, json, 'utf8');
+    console.error(`已写出 ${materials.length} 条素材 → ${outPath}；errors: ${errors.length}`);
+  } else {
+    console.log(json);
+  }
+}
+
 
 /**
  * 拉取日期窗口内四源素材

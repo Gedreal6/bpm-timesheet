@@ -36,6 +36,8 @@ export const DEFAULT_RULES = {
     /技能版本跟进|技能升级|版本跟进.*技能|升级验证/i,
     /办公工具额度|飞书消息能力核查|额度.*核查|消息能力核查/i,
     /lark-im|lark-cli|scope im:|API（|messages\.urgent/i,
+    // 2026-12-10 v1.1.0：个人生活/行政自助类不计工时（规则卡 v3.2）
+    /班车|通勤路线|理发|剪发|工牌|挂绳|订餐|外卖|点餐|取快递|洗牙|体检预约/i,
   ],
   hoursPerDay: 8,
   slotHours: 0.5,
