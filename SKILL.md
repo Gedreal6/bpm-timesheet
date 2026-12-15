@@ -1,6 +1,6 @@
 ---
 name: bpm-timesheet-1-1-0
-description: BPM 工时自动填报（北汽研究总院·国际产品协同中心口径）。从四个信息源（飞书日历、豆包工作会话、DSH 会话、workbuddy 文件变更）采集指定填报窗口内的工作素材，按填报规则（整车→技术→业务兜底分类；业务工时/中心运营/品牌及研发协同工作为当前主类）拆解成每天 8h 的工时草稿，经「工时填报通知」群 webhook 确认卡推送并 @本人，本人回复「确认」才提交 BPM（回复「修改 ...」按反馈改后重发；未回复保持草稿不提交）。每周五 10:00 云端定时填报之前所有未提交的工作日（正常每周一次即上周五至本周四 5 个工作日）。当用户要查工时填报状态、要汇总/填报某段时间的工时、要设置工时自动填报定时任务时使用。前提：本机数据源可达（~/.dsh/sessions、~/.workbuddy）、credentials.json 已配置、通知群 webhook 已配置（见 references/notify-channel.md）。
+description: BPM 工时自动填报（北汽研究总院·国际产品协同中心口径）。从五个信息源（飞书日历、豆包工作会话、DSH 会话、workbuddy 文件变更、Coremail 邮箱）采集指定填报窗口内的工作素材，按填报规则（整车→技术→业务兜底分类；业务工时/中心运营/品牌及研发协同工作为当前主类）拆解成每天 8h 的工时草稿，经「工时填报通知」群 webhook 确认卡推送并 @本人，本人回复「确认」才提交 BPM（回复「修改 ...」按反馈改后重发；未回复保持草稿不提交）。每周五 10:00 云端定时填报之前所有未提交的工作日（正常每周一次即上周五至本周四 5 个工作日）。当用户要查工时填报状态、要汇总/填报某段时间的工时、要设置工时自动填报定时任务时使用。前提：本机数据源可达（~/.dsh/sessions、~/.workbuddy）、credentials.json 已配置、通知群 webhook 已配置（见 references/notify-channel.md）。
 ---
 
 # BPM 工时自动填报
@@ -26,7 +26,7 @@ description: BPM 工时自动填报（北汽研究总院·国际产品协同中�
 1. 读 [references/notify-channel.md](references/notify-channel.md) 取 chat_id/webhook，判定通道（占位符/报错→会话兜底；实际值→群 webhook 模式）。
 2. 检查 references/credentials.json 已填（userid/password 占位「填」字样则报错让用户填，不硬试）。
 3. 数据源可达性：`~/.dsh/sessions`、`~/.workbuddy/changes-index`、豆包 `.sessions` 目录存在即可读（豆包 agent 实测可读本机文件；云端 cron 环境首跑时若采集为 0 条，回报用户并停在暂存前，绝不编造素材）。
-   **数据源缺失 = 预期自动降级，不是故障**：四源是同一份采集脚本按本机环境自动探测，本机有哪些目录就采哪几路。只有豆包工作+飞书环境（无 ~/.dsh/sessions、无 ~/.workbuddy）时自动降级为两源（豆包会话+飞书日历）照常跑，errors 里的 DSH/workbuddy 失败属预期，**不要人工补救、不要因此停流程**。
+   **数据源缺失 = 预期自动降级，不是故障**：五源是同一份采集脚本按本机环境自动探测，本机有哪些目录就采哪几路。只有豆包工作+飞书环境（无 ~/.dsh/sessions、无 ~/.workbuddy）时自动降级为两源（豆包会话+飞书日历）照常跑，errors 里的 DSH/workbuddy 失败属预期，**不要人工补救、不要因此停流程**。
 4. **校准（1.1.0 新增，规则卡三A节）**：login 后 queryDay 回读最近已提交的 1~2 个工作日，取其任务名称/描述风格作校准锚；窗口内日期回读状态为已提交/审批中的跳过。
 
 ## 步骤 1：采集（scripts/bpm-collect.mjs）
@@ -37,7 +37,8 @@ description: BPM 工时自动填报（北汽研究总院·国际产品协同中�
 ```
 
 - 直接输出 `{materials, errors}` JSON；指定第三个参数则写文件（stderr 打进度）。
-四源（feishu 日历 / doubao trajectory+assignment.md / dsh zstd 会话+工作区名 / workbuddy changes-index+db 标题），单源失败不阻断，errors 如实回报。素材行形状 `{date, source, text}`；豆包行带「主题」（首条 user）与「任务:」（assignment.md 首条需求），DSH 行带「工作区:」——这些是判断会话项目归属的关键线索，整个会话归属某工具/自动化项目时其下素材整体按工具调试处理。
+五源（feishu 日历 / doubao trajectory+assignment.md / dsh zstd 会话+工作区名 / workbuddy changes-index+db 标题 / mail 邮箱），单源失败不阻断，errors 如实回报。素材行形状 `{date, source, text}`；豆包行带「主题」（首条 user）与「任务:」（assignment.md 首条需求），DSH 行带「工作区:」——这些是判断会话项目归属的关键线索，整个会话归属某工具/自动化项目时其下素材整体按工具调试处理。
+- **邮箱源**=本机 Coremail 客户端 SDK（`http://127.0.0.1:11328`，需客户端常驻）；只取发件人/标题/摘要，敏感邮件按敏感词整封跳过；客户端未开时该源降级失败（拼一行 `[采集失败] 邮箱: ...`）不阻断其它源。
 注意：bpm-collect.mjs 是纯模块（无 CLI 入口），需经 runner import 调用 `collectAll(from, to)`；1.1.0 升版时收编 CLI 入口。
 
 ## 步骤 2：规则拆解（scripts/bpm-rules.mjs）

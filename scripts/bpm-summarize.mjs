@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 汇总模块主入口：日期窗口 → 四源采集 → 规则拆解 → （可选）确认卡推送
+// 汇总模块主入口：日期窗口 → 五源采集 → 规则拆解 → （可选）确认卡推送
 // 用法：node bpm-summarize.mjs [--from 2026-12-05] [--to 2026-12-11] [--push] [--dry]
 //   --from/--to  填报窗口（默认：上周五 ~ 本周四，仅含工作日）
 //   --push       采集+拆解后直接走确认卡推送（逐日暂存→webhook→轮询确认）
@@ -54,8 +54,8 @@ async function main() {
 
   console.log(`[汇总] 填报窗口 ${from} ~ ${to}，工作日: ${days.join(', ')}`);
 
-  // 1) 四源采集
-  console.log('[采集] 四源拉取中…');
+  // 1) 五源采集
+  console.log('[采集] 五源拉取中…');
   const { materials, errors } = collectAll(from, to, m => console.log('  ' + m));
   if (errors.length) console.log('[采集] 部分源失败: ' + errors.join('; '));
   console.log(`[采集] 共 ${materials.length} 条素材`);

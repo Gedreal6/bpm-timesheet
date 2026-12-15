@@ -1,6 +1,6 @@
-// 汇总模块·四源采集器：按日期范围拉取各信息源的原始工作内容素材
+// 汇总模块·五源采集器：按日期范围拉取各信息源的原始工作内容素材
 // 采集容错原则：单源失败不影响整体，失败源记入 materials.errors
-// 每个源返回 [{ date: 'YYYY-MM-DD', source: 'feishu'|'doubao'|'dsh'|'workbuddy', text }]
+// 每个源返回 [{ date: 'YYYY-MM-DD', source: 'feishu'|'doubao'|'dsh'|'workbuddy'|'mail', text }]
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +12,7 @@ const LARK = path.join(HOME, '.workbuddy/binaries/node/cli-connector-packages/no
 const NODE = path.join(HOME, '.workbuddy/binaries/node/versions/22.23.4-6/node.exe');
 const DOUBAO_SESSIONS = path.join(HOME, 'AppData/Local/DoubaoWork/User Data/Default/.doubaowork/agent_mode/workspace/.sessions');
 const DSH_SESSIONS = path.join(HOME, '.dsh/sessions');
+const MAIL_SDK = 'http://127.0.0.1:11328/sdk';
 
 /** lark-cli 落盘执行（管道易卡死，stderr 有 WARN 会污染 JSON，必须分离；stdio 须用 fd 而非路径） */
 function larkJson(args, timeoutMs = 60000) {
@@ -220,6 +221,59 @@ export function collectWorkbuddy(dateFrom, dateTo) {
   return out;
 }
 
+/* ---------- 源 5：邮箱（本机 Coremail 客户端本地 SDK） ---------- */
+
+/**
+ * Coremail 本地 SDK 调用：POST http://127.0.0.1:11328/sdk?func=<函数名>，body 为 JSON
+ * 响应 { code, var, msg }；HTTP 非 2xx / JSON 解析失败均抛错
+ */
+async function fetchMailSdk(func, body, timeoutMs = 10000) {
+  const res = await fetch(`${MAIL_SDK}?func=${encodeURIComponent(func)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`SDK HTTP ${res.status}`);
+  return await res.json();
+}
+
+// fetch 只能是异步的，而 collectMail/collectAll 走同步调用链（bpm-summarize 同步解构 collectAll 结果），
+// 故模块加载时预取一次邮箱清单，collectMail 只做同步过滤；客户端未开时记下错误，由 collectMail 降级为一行失败提示。
+let MAIL_LIST = [];
+let MAIL_ERROR = '';
+try {
+  const j = await fetchMailSdk('listMails', { Account: '@@any', FID: -1, Limit: 50 });
+  MAIL_LIST = Array.isArray(j?.var?.Mails) ? j.var.Mails : [];
+} catch (e) {
+  MAIL_ERROR = String(e?.message || e);
+}
+
+// 命中标题或摘要即整封跳过（工资/薪资等敏感信息不录入工时素材）
+const MAIL_SENSITIVE = ['工资', '薪资', '薪酬', '绩效', 'offer', '银行卡', '个税', '社保', '密码', '验证码', '凭证', '重置', '身份证', '奖金', '公积金'];
+
+export function collectMail(dateFrom, dateTo) {
+  const out = [];
+  try {
+    if (MAIL_ERROR) out.push({ date: dateFrom, source: 'mail', text: `[采集失败] 邮箱: ${MAIL_ERROR.slice(0, 80)}` });
+    for (const m of MAIL_LIST) {
+      const rec = Number(m?.RecTime);
+      if (!rec) continue;
+      const date = new Date(rec * 1000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+      if (date < dateFrom || date > dateTo) continue;
+      const from = m.SenderDecode?.Name || m.SenderDecode?.Display || m.Sender || '?';
+      const subj = (m.Subject || '(无主题)').replace(/\s+/g, ' ').slice(0, 100);
+      const sum = (m.Summary || '').replace(/\s+/g, ' ').slice(0, 100);
+      const hay = `${subj} ${sum}`.toLowerCase();
+      if (MAIL_SENSITIVE.some(w => hay.includes(w.toLowerCase()))) continue;
+      out.push({ date, source: 'mail', text: `[邮件] 发件人:${from}｜标题:${subj}｜摘要:${sum}` });
+    }
+  } catch (e) {
+    out.push({ date: dateFrom, source: 'mail', text: `[采集失败] 邮箱: ${e.message.slice(0, 80)}` });
+  }
+  return out;
+}
+
 /* ---------- CLI 入口（1.1.0 新增） ---------- */
 
 // 用法：node bpm-collect.mjs <from> <to> [out.json]
@@ -243,7 +297,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(_f2p(impor
 
 
 /**
- * 拉取日期窗口内四源素材
+ * 拉取日期窗口内五源素材
  * @param {string} dateFrom 'YYYY-MM-DD'（含）
  * @param {string} dateTo 'YYYY-MM-DD'（含）
  * @param {object} [log] 可选日志函数
@@ -254,6 +308,7 @@ export function collectAll(dateFrom, dateTo, log = () => {}) {
   const sources = [
     ['feishu', collectFeishu], ['doubao', collectDoubao],
     ['dsh', collectDsh], ['workbuddy', collectWorkbuddy],
+    ['mail', collectMail],
   ];
   const materials = [];
   for (const [name, fn] of sources) {
