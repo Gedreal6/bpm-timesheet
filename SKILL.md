@@ -1,5 +1,5 @@
 ---
-name: bpm-timesheet-1-1-0
+name: bpm-timesheet-1-4-0
 description: BPM 工时自动填报（北汽研究总院·国际产品协同中心口径）。从五个信息源（飞书日历、豆包工作会话、DSH 会话、workbuddy 文件变更、Coremail 邮箱）采集指定填报窗口内的工作素材，按填报规则（整车→技术→业务兜底分类；业务工时/中心运营/品牌及研发协同工作为当前主类）拆解成每天合计 8h、每条 ≤4h 的工时草稿（请假日不填，加班工时 18:00 起算），经「工时填报通知」群 webhook 确认卡推送并 @本人，本人回复「确认」才提交 BPM（回复「修改 ...」按反馈改后重发；未回复保持草稿不提交）。每周五 10:00 本地电脑（豆包工作桌面客户端）定时填报之前所有未提交的工作日（不含触发当天；正常每周一次即上周五至本周四 5 个工作日）。当用户要查工时填报状态、要汇总/填报某段时间的工时、要设置工时自动填报定时任务时使用。前提：本机数据源可达（~/.dsh/sessions、~/.workbuddy）、credentials.json 已配置、通知群 webhook 已配置（见 references/notify-channel.md）。
 ---
 
@@ -92,3 +92,4 @@ node "<scripts目录>/bpm-write.mjs" submit <date> <rows.json> --confirmed
 - 1.2.0（2026-12-16）：规则卡升 v4，落地用户补充的三条规则——①加班工时从 18:00 起算（比自动补提加班项目早 30 分钟）：识别到加班则加班时长 = 补提统计时长 + 0.5h，再按 0.5h 挡位向上取整（bpm-rules.calcOvertimeHour），无加班不填；②每日每条记录标准工时 ≤4h，buildDraft 自动拆行（8h → 4h+4h），LLM 描述按行分配（bpm-summarize.distributeDesc），确认卡逐行展示；③请假日不填工时：detectLeaveDays 识别日历/素材中的请假日，bpm-summarize 跳过该日（不暂存、不占位、不套用零素材日），确认卡注明「请假跳过」，留待工时系统自动处理。顺带修复 loadRules 误命中「流程制度管理」导致 taskType/taskName 取错的 bug。**升版已同步覆盖 cron 18986061040386 的 query。**
 - 1.3.0（2026-12-16）：规则卡升 v5——会议内容统一归类到 **业务工时 / 部门运营管理 / 会议管理**（分类判定顺序第 0 位最高优先）：飞书日程块与素材中的会议关键词均识别为会议（bpm-rules.isMeetingBlock），buildDraft 会议单独分组、单独成行排在工作行之后，会议工时按日程时长估算（无依据默认 0.5h，整天只有会议按 8h），任务名称「会议管理」；bpm-llm 提示词同步。**升版已同步覆盖 cron 18986061040386 的 query。**
 - 1.4.0（2026-12-16）：规则卡升 v6——会议再分两类：①明显项目相关的会议（内容含项目代号如 B31/R90/BX1，bpm-rules.extractProjectCode）→ **整车项目（zcxm）/ 项目代号（projecCode）/ 任务类型「项目会议管理」/ 任务名称「待定」**，确认卡加「任务名称待定」提示（bpm-confirm）；②其余部门会议仍按 业务工时/部门运营管理/会议管理。buildDraft 支持多个会议组分别成行与工时分摊；bpm-llm/SKILL/README 同步。**升版已同步覆盖 cron 18986061040386 的 query。**
+- 1.4.0 版本号对齐（2026-12-16）：目录名与 frontmatter `name` 由历史沿用的 `bpm-timesheet-1-1-0` 改为 `bpm-timesheet-1-4-0`，与文档版本号 1.4.0 一致；旧目录 `bpm-timesheet-1-1-0` 原地改为弃用占位。脚本、规则卡内容无改动。
