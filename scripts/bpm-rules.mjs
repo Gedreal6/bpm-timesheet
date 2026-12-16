@@ -4,6 +4,7 @@
 //  - agent/工具配置类工作不计入工时
 //  - 0.5h 最小挡位，一天 8h，不足并入最大工作块
 //  - 任务名称匹配不到时沿用前一天（默认「品牌及研发协同工作」），不新建
+//  - v4（2026-12-16）：每条记录标准工时 ≤4h（超出拆行）；请假日不生成草稿；加班工时 = 补提时长 +30min 后 0.5h 向上取整
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,6 +42,12 @@ export const DEFAULT_RULES = {
   ],
   hoursPerDay: 8,
   slotHours: 0.5,
+  // v4（2026-12-16）：每日每条记录标准工时上限，超出则拆行（规则卡第二节）
+  maxHoursPerRow: 4,
+  // v4：工时表加班工时口径——从 18:00 起算（比自动补提 18:30 早 30 分钟）：识别到加班则 +30 分钟，再按 0.5h 挡位向上取整（规则卡第四节）
+  overtime: { addMinutes: 30, slotMinutes: 30 },
+  // v4：请假类日程关键词（规则卡第八节），命中则当天不填工时
+  leavePatterns: [/请假|休假|年假|病假|事假|调休|婚假|产假|陪产假|哺乳假|丧假|护理假|工伤假|带薪假/],
 };
 
 /** 简易读取 规则卡.md 中的规则要点（文档为主，代码内 DEFAULT_RULES 兜底） */
@@ -48,16 +55,76 @@ export function loadRules() {
   try {
     const md = fs.readFileSync(RULES_PATH, 'utf8');
     const rules = { ...DEFAULT_RULES };
-    // 任务类型
-    const tt = md.match(/任务类型[^\n]*?「([^」]+)」/);
-    if (tt) rules.taskType = tt[1];
-    // 默认任务名称
-    const tn = md.match(/任务名称[^\n]*?「([^」]+)」/);
-    if (tn) rules.defaultTaskName = tn[1];
+    // 任务类型 / 任务名称：只取「业务工时」那一行的「任务类型填…任务名称填…」（第 0 位「流程制度管理」行也含「任务类型」且提到「业务工时」，不能按关键词直接取首个命中）
+    const ywLine = md.split('\n').find(l => l.includes('业务工时') && l.includes('任务类型填') && l.includes('任务名称填'));
+    if (ywLine) {
+      const tt = ywLine.match(/任务类型[^「]*「([^」]+)」/);
+      const tn = ywLine.match(/任务名称[^「]*「([^」]+)」/);
+      if (tt) rules.taskType = tt[1];
+      if (tn) rules.defaultTaskName = tn[1];
+    }
+    // 单条记录标准工时上限（规则卡第二节：「每条记录…不超过 4h」）
+    const mr = md.match(/每条记录[^\n]*?(\d+(?:\.\d+)?)\s*h/i);
+    if (mr) rules.maxHoursPerRow = Number(mr[1]);
     return rules;
   } catch {
     return { ...DEFAULT_RULES };
   }
+}
+
+/**
+ * 把一组总工时按每行上限拆成多行（0.5h 挡位）
+ * 例：8h、上限 4h → [4, 4]；4.5h → [4, 0.5]；6h → [4, 2]
+ */
+export function splitHours(totalHours, maxPerRow = 4) {
+  const cap = Math.max(0.5, Number(maxPerRow) || 4);
+  const out = [];
+  let left = round05(Number(totalHours) || 0);
+  while (left > 1e-9) {
+    const h = round05(Math.min(cap, left));
+    out.push(h);
+    left = round05(left - h);
+  }
+  return out;
+}
+
+/**
+ * 工时表加班工时（规则卡 v4 第四节）：
+ * 加班自动补提项目工作日从 18:30 起算；工时表从 18:00 起算（早 30 分钟），
+ * 识别到加班（baseMinutes > 0）→ 时长 +30 分钟后按 0.5h（30 分钟）挡位向上取整；无加班返回 0。
+ * @param {number} baseMinutes 加班自动补提项目统计的加班时长（分钟）
+ * @returns {number} 工时表加班工时（h，0.5 的倍数）
+ */
+export function calcOvertimeHour(baseMinutes, rules = DEFAULT_RULES) {
+  const base = Number(baseMinutes) || 0;
+  if (base <= 0) return 0;
+  const add = rules.overtime?.addMinutes ?? 30;
+  const slot = rules.overtime?.slotMinutes ?? 30;
+  return Math.ceil((base + add) / slot) / 2;
+}
+
+/**
+ * 识别请假日（规则卡 v4 第八节）：以飞书日历日程为主，辅以明确指向当日请假的其他素材
+ * @returns {Object<string, string>} date → 命中证据（空对象 = 无请假日）
+ */
+export function detectLeaveDays(materials, rules = DEFAULT_RULES) {
+  const pats = rules.leavePatterns || DEFAULT_RULES.leavePatterns;
+  const hits = {};
+  for (const m of materials || []) {
+    const text = m?.text || '';
+    if (!m?.date || /\[采集失败\]/.test(text)) continue;
+    const isCal = /^\[日程/.test(text);
+    let hit = false;
+    if (isCal) {
+      hit = pats.some(p => p.test(text));
+    } else {
+      // 非日历素材只认明确指向请假事实的表述，避免「怎么请假 / 请假流程」误判
+      hit = /(今天|今日|当天|上午|下午|全天|明天).{0,8}(请假|休年假|请年假|病假|事假|婚假|产假|陪产假|丧假|调休)|(请假|休年假|请年假|病假|事假|婚假|产假|陪产假|丧假|调休).{0,8}(一天|全天|半天|上午|下午|\d+\s*小时)/.test(text)
+        && !/怎么请假|请假流程|请假制度|请假规则/.test(text);
+    }
+    if (hit && (!hits[m.date] || isCal)) hits[m.date] = text.replace(/^\[[^\]]+\]\s*/, '').slice(0, 60);
+  }
+  return hits;
 }
 
 /** 判断一条素材是否为 agent/工具配置类（不计工时） */
@@ -163,17 +230,24 @@ function clusterByTheme(items) {
 }
 
 /**
- * 工作块 → 草稿行（v2 规则：拆分颗粒度到「工时大类 + 任务类型」级，不再往下细分）
- * 同一天、同一大类、同一任务类型 → 合并成一条 8h；出现不同大类才拆多条（合计仍 8h）
+ * 工作块 → 草稿行（v4 规则：按「工时大类 + 任务类型」归类，每条记录标准工时 ≤4h，超出拆行）
+ * 同一天、同一大类、同一任务类型的工作量合并后按 ≤maxHoursPerRow 拆成多行（如 8h → 4h+4h），合计仍 8h；
+ * 出现不同大类才叠加多组（主组扣掉其余组占位时长，再各自按 ≤4h 拆行）。
+ * leaveDays 中的日期（请假日，规则卡第八节）直接跳过、不生成草稿行。
+ * @param {Object} blocksByDate groupByDate 产出
+ * @param {object} rules
+ * @param {Set<string>} [leaveDays] 请假日集合
  * @returns {Array<{date, rows: Array<row>}>} 与 bpm-write.saveDraft 对接的形状
  */
-export function buildDraft(blocksByDate, rules = DEFAULT_RULES) {
+export function buildDraft(blocksByDate, rules = DEFAULT_RULES, leaveDays = new Set()) {
   const dates = Object.keys(blocksByDate).sort();
   const result = [];
+  const maxPerRow = rules.maxHoursPerRow || 4;
   for (const date of dates) {
+    if (leaveDays.has(date)) continue; // 请假日：当天不填工时，等工时系统自动处理
     const blocks = blocksByDate[date];
     if (!blocks.length) continue;
-    // 按「大类 + 任务类型」分组；每条描述合并该组全部工作块素材
+    // 按「大类 + 任务类型」分组；每组描述合并该组全部工作块素材
     const groups = new Map(); // key: cat|taskType → { cat, taskType, items }
     for (const b of blocks) {
       const cat = classify(b.theme, rules);
@@ -182,19 +256,26 @@ export function buildDraft(blocksByDate, rules = DEFAULT_RULES) {
       groups.get(key).items.push(...b.items);
     }
     const entries = [...groups.values()];
-    const rows = entries.map((g, i) => row({
-      category: g.cat,
-      taskType: g.taskType,
-      taskName: rules.defaultTaskName,
-      // 只有一个组 → 整天 8h；多组 → 主组 8h 其余占位 0.5（后续由 LLM/人工再分），最后统一凑 8
-      normalHour: i === 0 ? rules.hoursPerDay : rules.slotHours,
-      taskDescription: g.items.slice(0, 3).join('；').slice(0, 100),
-    }));
-    // 凑满 8h：多组时从第一组扣掉其他组占用的时长
-    if (rows.length > 1) {
-      const rest = rows.slice(1).reduce((a, r) => a + parseFloat(r.normalHour), 0);
-      rows[0].normalHour = String(round05(rules.hoursPerDay - rest));
-    }
+    // 各组分配工时：单组 → 整天 8h；多组 → 主组 8h 其余占位 0.5（后续由 LLM/人工再分）
+    const groupHours = entries.map((g, i) => i === 0
+      ? (entries.length === 1 ? rules.hoursPerDay : round05(rules.hoursPerDay - rules.slotHours * (entries.length - 1)))
+      : rules.slotHours);
+    // 每组按 ≤ maxPerRow 拆行；该组事项按行数均分到各行描述
+    const rows = [];
+    entries.forEach((g, gi) => {
+      const chunks = splitHours(groupHours[gi], maxPerRow);
+      const per = Math.ceil(g.items.length / chunks.length) || 1;
+      chunks.forEach((h, ri) => {
+        const part = g.items.slice(ri * per, (ri + 1) * per);
+        rows.push(row({
+          category: g.cat,
+          taskType: g.taskType,
+          taskName: rules.defaultTaskName,
+          normalHour: h,
+          taskDescription: (part.length ? part : g.items).slice(0, 3).join('；').slice(0, 100),
+        }));
+      });
+    });
     result.push({ date, rows: rows.map(r => ({ ...r, normalHour: String(r.normalHour) })) });
   }
   return result;

@@ -6,7 +6,7 @@
 //   --dry        只打印草稿，不暂存不推送
 import { login } from './bpm-login.mjs';
 import { collectAll } from './bpm-collect.mjs';
-import { loadRules, groupByDate, buildDraft, classify } from './bpm-rules.mjs';
+import { loadRules, groupByDate, buildDraft, classify, splitHours, detectLeaveDays } from './bpm-rules.mjs';
 import { row } from './bpm-write.mjs';
 import { requestConfirmation } from './bpm-confirm.mjs';
 
@@ -45,6 +45,21 @@ function parseArgs(argv) {
   return o;
 }
 
+/** 把 LLM 给出的描述列表分配到各行（v4 拆行后每行 ≤4h，各有自己的描述） */
+function distributeDesc(desc, n) {
+  const list = (desc || []).map(s => String(s).trim()).filter(Boolean);
+  if (!n) return [];
+  if (n === 1) return [list.join('；').slice(0, 100)];
+  if (list.length >= n) return list.slice(0, n);
+  // 描述条数不足：按「；」拆子句再均分；仍不足则复用已有句子
+  const clauses = list.join('；').split(/[；;]/).map(s => s.trim()).filter(Boolean);
+  if (clauses.length >= n) {
+    const per = Math.ceil(clauses.length / n);
+    return Array.from({ length: n }, (_, i) => clauses.slice(i * per, (i + 1) * per).join('；'));
+  }
+  return Array.from({ length: n }, (_, i) => list[i] || list[list.length - 1] || '');
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const [defFrom, defTo] = defaultWindow();
@@ -62,32 +77,40 @@ async function main() {
 
   // 2) 规则拆解
   const rules = loadRules();
+  // 2.1) 请假日识别（规则卡 v4 第八节）：识别到的请假日当天不填工时（不暂存不提交，等工时系统自动处理）
+  const leaveDays = detectLeaveDays(materials, rules);
+  const leaveDates = Object.keys(leaveDays).filter(d => days.includes(d)).sort();
+  for (const d of leaveDates) console.log(`[请假] ${d} 识别为请假日，不填工时（依据: ${leaveDays[d]}），留待工时系统自动处理`);
+  const activeDays = days.filter(d => !leaveDays[d]);
   const blocksByDate = groupByDate(materials, rules);
-  let draft = buildDraft(blocksByDate, rules);
+  let draft = buildDraft(blocksByDate, rules, new Set(leaveDates));
 
-  // 2.5) LLM 概括：每天把素材清单交给豆包 CLI 出一条复合描述，替换规则式描述（v2：不拆行，只换描述文本）
+  // 2.5) LLM 概括：每天把素材清单交给 LLM 出 1~2 条复合描述，写回该日 rows（v4：拆行后按行分配描述）
   if (!args.noLlm) {
     const { summarizeDay } = await import('./bpm-llm.mjs');
     for (const d of draft) {
       const blocks = blocksByDate[d.date] || [];
       const desc = summarizeDay(d.date, blocks);
       if (desc?.length) {
-        // v2 合并颗粒度：每天一条记录 8h，LLM 多条输出串成一条复合描述
-        const text = desc.join('；').slice(0, 100);
-        for (const r of d.rows) r.taskDescription = text;
-        console.log(`[LLM] ${d.date} → ${text}`);
+        const parts = distributeDesc(desc, d.rows.length).map(s => s.slice(0, 100));
+        d.rows.forEach((r, i) => { r.taskDescription = parts[i]; });
+        console.log(`[LLM] ${d.date} → ${parts.join(' ｜ ')}`);
       } else {
         console.log(`[LLM] ${d.date} 概括失败，保留规则式描述`);
       }
     }
   }
 
-  // 只保留窗口内的工作日（采集器可能带回窗口外日期）
-  draft = draft.filter(d => days.includes(d.date));
-  // 缺日子补空块提示（当天无素材 → 仍需 8h，先占位待人工）
-  for (const date of days) {
+  // 只保留窗口内、非请假的工作日（采集器可能带回窗口外日期）
+  draft = draft.filter(d => activeDays.includes(d.date));
+  // 缺日子补空块提示（当天无素材 → 仍需 8h，占位待人工；v4：占位行同样按 ≤4h 拆行）
+  for (const date of activeDays) {
     if (!draft.find(d => d.date === date)) {
-      draft.push({ date, rows: [row({ category: 'ywxm', taskType: rules.taskType, taskName: rules.defaultTaskName, normalHour: 8, taskDescription: '(素材不足，待人工补充)' })] });
+      const rows = splitHours(rules.hoursPerDay, rules.maxHoursPerRow).map(h => row({
+        category: 'ywxm', taskType: rules.taskType, taskName: rules.defaultTaskName,
+        normalHour: h, taskDescription: '(素材不足，待人工补充)',
+      }));
+      draft.push({ date, rows });
       console.log(`[拆解] ${date} 无素材，已占位待人工补充`);
     }
   }
@@ -98,11 +121,17 @@ async function main() {
     for (const r of rows) console.log(`  ${date} ${r.taskType}/${r.taskName} ${r.normalHour}h: ${r.taskDescription?.slice(0, 50)}`);
   }
 
+  if (!draft.length) return console.log('[汇总] 窗口内无可填报工作日（均为请假日或无工作日），不推送确认卡');
+
   if (args.dry) return console.log('[dry] 结束，不暂存不推送');
+
+  const leaveNote = leaveDates.length
+    ? `\n\n【请假跳过】${leaveDates.map(d => `${d}（${leaveDays[d]}）`).join('；')}：识别为请假日，当天不填工时、未暂存未提交，留待工时系统自动处理。`
+    : '';
 
   // 3) 确认卡（逐日暂存 → webhook 推送 → 轮询）
   const { sid } = await login();
-  const r = await requestConfirmation({ sid, dates: draft, pollIntervalSec: 30, timeoutMin: 60 });
+  const r = await requestConfirmation({ sid, dates: draft, pollIntervalSec: 30, timeoutMin: 60, extraNote: leaveNote });
   console.log('[确认] ' + JSON.stringify({ confirmed: r.confirmed, timeout: r.timeout, feedback: r.feedback }));
 }
 
