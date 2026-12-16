@@ -5,6 +5,7 @@
 //  - 0.5h 最小挡位，一天 8h，不足并入最大工作块
 //  - 任务名称匹配不到时沿用前一天（默认「品牌及研发协同工作」），不新建
 //  - v4（2026-12-16）：每条记录标准工时 ≤4h（超出拆行）；请假日不生成草稿；加班工时 = 补提时长 +30min 后 0.5h 向上取整
+//  - v5（2026-12-16）：会议内容统一归 业务工时/部门运营管理/会议管理（最高优先，单独成行）
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,6 +49,9 @@ export const DEFAULT_RULES = {
   overtime: { addMinutes: 30, slotMinutes: 30 },
   // v4：请假类日程关键词（规则卡第八节），命中则当天不填工时
   leavePatterns: [/请假|休假|年假|病假|事假|调休|婚假|产假|陪产假|哺乳假|丧假|护理假|工伤假|带薪假/],
+  // v5（2026-12-16）：会议内容统一归 业务工时 / 部门运营管理 / 会议管理（规则卡第一节第 0 位，最高优先）
+  meeting: { category: 'ywxm', taskType: '部门运营管理', taskName: '会议管理' },
+  meetingPatterns: [/会议|开会|参会|周会|例会|评审会?|研讨会|启动会|汇报会|沟通会|复盘会|座谈会|讨论会|对齐会|宣讲会|答辩|晨会|夕会|专题会|协调会|推进会|碰头会|务虚会/],
 };
 
 /** 简易读取 规则卡.md 中的规则要点（文档为主，代码内 DEFAULT_RULES 兜底） */
@@ -62,6 +66,14 @@ export function loadRules() {
       const tn = ywLine.match(/任务名称[^「]*「([^」]+)」/);
       if (tt) rules.taskType = tt[1];
       if (tn) rules.defaultTaskName = tn[1];
+    }
+    // 会议类任务类型/任务名称（规则卡第一节第 0 位：业务工时 / 部门运营管理 / 会议管理）
+    const mtLine = md.split('\n').find(l => l.includes('会议') && l.includes('部门运营管理') && l.includes('会议管理'));
+    if (mtLine) {
+      const mt = mtLine.match(/任务类型[^「]*「([^」]+)」/);
+      const mn = mtLine.match(/任务名称[^「]*「([^」]+)」/);
+      if (mt) rules.meeting = { ...rules.meeting, taskType: mt[1] };
+      if (mn) rules.meeting = { ...rules.meeting, taskName: mn[1] };
     }
     // 单条记录标准工时上限（规则卡第二节：「每条记录…不超过 4h」）
     const mr = md.match(/每条记录[^\n]*?(\d+(?:\.\d+)?)\s*h/i);
@@ -125,6 +137,14 @@ export function detectLeaveDays(materials, rules = DEFAULT_RULES) {
     if (hit && (!hits[m.date] || isCal)) hits[m.date] = text.replace(/^\[[^\]]+\]\s*/, '').slice(0, 60);
   }
   return hits;
+}
+
+/** 判断一个工作块是否为会议类（规则卡 v5）：飞书日历日程块视为会议；其他素材标题/内容命中会议关键词也算 */
+export function isMeetingBlock(b, rules = DEFAULT_RULES) {
+  if (b.isEvent) return true;
+  const pats = rules.meetingPatterns || DEFAULT_RULES.meetingPatterns;
+  const text = `${b.theme || ''} ${(b.items || []).join(' ')}`;
+  return pats.some(p => p.test(text));
 }
 
 /** 判断一条素材是否为 agent/工具配置类（不计工时） */
@@ -230,10 +250,11 @@ function clusterByTheme(items) {
 }
 
 /**
- * 工作块 → 草稿行（v4 规则：按「工时大类 + 任务类型」归类，每条记录标准工时 ≤4h，超出拆行）
- * 同一天、同一大类、同一任务类型的工作量合并后按 ≤maxHoursPerRow 拆成多行（如 8h → 4h+4h），合计仍 8h；
- * 出现不同大类才叠加多组（主组扣掉其余组占位时长，再各自按 ≤4h 拆行）。
- * leaveDays 中的日期（请假日，规则卡第八节）直接跳过、不生成草稿行。
+ * 工作块 → 草稿行（v5 规则：按「工时大类 + 任务类型 + 任务名称」归类，会议单独成行，每条记录 ≤4h）
+ * - 会议块（isMeetingBlock）统一归 业务工时/部门运营管理/会议管理（规则卡第一节第 0 位，最高优先）
+ * - 同天同组工作量合并后按 ≤maxHoursPerRow 拆成多行（如 8h → 4h+4h），合计仍 8h
+ * - 多组时：会议组工时按日程时长估算（无依据默认 0.5h），剩余归其他工作行（主工作组扣掉其余组占位 0.5h）；会议行排最后
+ * - leaveDays 中的日期（请假日，规则卡第八节）直接跳过、不生成草稿行
  * @param {Object} blocksByDate groupByDate 产出
  * @param {object} rules
  * @param {Set<string>} [leaveDays] 请假日集合
@@ -243,23 +264,48 @@ export function buildDraft(blocksByDate, rules = DEFAULT_RULES, leaveDays = new 
   const dates = Object.keys(blocksByDate).sort();
   const result = [];
   const maxPerRow = rules.maxHoursPerRow || 4;
+  const meeting = rules.meeting || DEFAULT_RULES.meeting;
   for (const date of dates) {
     if (leaveDays.has(date)) continue; // 请假日：当天不填工时，等工时系统自动处理
     const blocks = blocksByDate[date];
     if (!blocks.length) continue;
-    // 按「大类 + 任务类型」分组；每组描述合并该组全部工作块素材
-    const groups = new Map(); // key: cat|taskType → { cat, taskType, items }
+    // 按「大类 + 任务类型 + 任务名称」分组；每组描述合并该组全部工作块素材
+    const groups = new Map(); // key: cat|taskType|taskName → { cat, taskType, taskName, items, isMeeting, eventHours }
     for (const b of blocks) {
-      const cat = classify(b.theme, rules);
-      const key = `${cat}|${rules.taskType}`;
-      if (!groups.has(key)) groups.set(key, { cat, taskType: rules.taskType, items: [] });
-      groups.get(key).items.push(...b.items);
+      const isMeeting = isMeetingBlock(b, rules);
+      const cat = isMeeting ? (meeting.category || 'ywxm') : classify(b.theme, rules);
+      const taskType = isMeeting ? meeting.taskType : rules.taskType;
+      const taskName = isMeeting ? meeting.taskName : rules.defaultTaskName;
+      const key = `${cat}|${taskType}|${taskName}`;
+      if (!groups.has(key)) groups.set(key, { cat, taskType, taskName, items: [], isMeeting, eventHours: 0 });
+      const g = groups.get(key);
+      g.items.push(...b.items);
+      if (isMeeting && b.isEvent) g.eventHours += Number(b.hours) || 0;
     }
-    const entries = [...groups.values()];
-    // 各组分配工时：单组 → 整天 8h；多组 → 主组 8h 其余占位 0.5（后续由 LLM/人工再分）
-    const groupHours = entries.map((g, i) => i === 0
-      ? (entries.length === 1 ? rules.hoursPerDay : round05(rules.hoursPerDay - rules.slotHours * (entries.length - 1)))
-      : rules.slotHours);
+    // 工作行在前、会议行在后（与「干活在前、会议放最后」一致）
+    const entries = [...groups.values()].sort((a, b) => Number(a.isMeeting) - Number(b.isMeeting));
+    // 各组分配工时
+    let groupHours;
+    if (entries.length === 1) {
+      groupHours = [rules.hoursPerDay];
+    } else if (entries.some(g => g.isMeeting)) {
+      const meetG = entries.find(g => g.isMeeting);
+      const others = entries.filter(g => !g.isMeeting);
+      // 会议组：按日程时长估算（无日程时长依据默认 0.5h），最低 0.5h、最多给其他组各留 0.5h
+      const maxMeet = Math.max(rules.slotHours, round05(rules.hoursPerDay - rules.slotHours * others.length));
+      const meetHours = Math.min(maxMeet, Math.max(rules.slotHours, round05(meetG.eventHours || rules.slotHours)));
+      const rest = round05(rules.hoursPerDay - meetHours);
+      groupHours = entries.map(g => {
+        if (g.isMeeting) return meetHours;
+        const oi = others.indexOf(g);
+        return oi === 0 ? round05(rest - rules.slotHours * (others.length - 1)) : rules.slotHours;
+      });
+    } else {
+      // 无可识别会议：沿用旧口径（首组 = 8h 扣掉其余组各 0.5h 占位）
+      groupHours = entries.map((g, i) => i === 0
+        ? round05(rules.hoursPerDay - rules.slotHours * (entries.length - 1))
+        : rules.slotHours);
+    }
     // 每组按 ≤ maxPerRow 拆行；该组事项按行数均分到各行描述
     const rows = [];
     entries.forEach((g, gi) => {
@@ -270,7 +316,7 @@ export function buildDraft(blocksByDate, rules = DEFAULT_RULES, leaveDays = new 
         rows.push(row({
           category: g.cat,
           taskType: g.taskType,
-          taskName: rules.defaultTaskName,
+          taskName: g.taskName,
           normalHour: h,
           taskDescription: (part.length ? part : g.items).slice(0, 3).join('；').slice(0, 100),
         }));
