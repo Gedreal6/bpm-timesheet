@@ -98,8 +98,13 @@ export async function requestConfirmation(opts) {
   const CAT_CN = { zcxm: '整车项目', jsxm: '技术项目', dlxm: '独立项目', ywxm: '业务工时', qtxm: '其他' };
   const dateHeader = saved.map(s => `◆ ${s.date}（周${'日一二三四五六'[new Date(s.date + 'T00:00:00').getDay()]}）合计 ${s.totalHours}h`).join('\n');
   const cards = dates.flatMap(({ date, rows }) =>
-    rows.map(r => `${date}\n【工时模块】${CAT_CN[r.categoryName] || r.categoryName}\n【任务类型】${r.taskType}\n【任务名称】${r.taskName}\n【标准工时】${r.normalHour}h\n【加班工时】${r.overtimeHour || 0}h\n【任务描述】${r.taskDescription || '—'}`));
-  const text = `【工时填报草稿 待确认】\n${dateHeader}\n\n——— 详细信息如下 ———\n\n${cards.join('\n\n')}${extraNote ? `\n\n${extraNote}` : ''}\n\n回复「确认」= 按此提交；回复「修改 ...」= 我改完重发；未回复则保持草稿不提交。`;
+    rows.map(r => `${date}\n【工时模块】${CAT_CN[r.categoryName] || r.categoryName}\n【任务类型】${r.taskType}\n【任务名称】${r.taskName}${r.projecCode ? `\n【项目代号】${r.projecCode}` : ''}\n【标准工时】${r.normalHour}h\n【加班工时】${r.overtimeHour || 0}h\n【任务描述】${r.taskDescription || '—'}`));
+  // v6（2026-12-16）：项目会议行任务名称暂填「待定」，在确认卡提示本人确认正式名称
+  const pendingNameDates = [...new Set(dates.flatMap(({ date, rows }) => rows.filter(r => r.taskName === '待定').map(() => date)))];
+  const pendingNote = pendingNameDates.length
+    ? `\n\n【任务名称待定】${pendingNameDates.join('、')} 的项目会议行任务名称暂填「待定」，请确认正式任务名称（可直接回复「修改 ...」）或回复「确认」按当前内容提交。`
+    : '';
+  const text = `【工时填报草稿 待确认】\n${dateHeader}\n\n——— 详细信息如下 ———\n\n${cards.join('\n\n')}${pendingNote}${extraNote ? `\n\n${extraNote}` : ''}\n\n回复「确认」= 按此提交；回复「修改 ...」= 我改完重发；未回复则保持草稿不提交。`;
 
   if (!webhook) {
     return { confirmed: false, fallback: true, dateHeader, cards, note: 'webhook 未配置：会话内兜底模式，请人工在群里/会话确认' };
