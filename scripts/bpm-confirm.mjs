@@ -11,8 +11,11 @@ import { saveDraft, queryDay, validateDay } from './bpm-write.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const LARK = process.env.LARK_CLI ||
-  path.join(process.env.HOME || process.env.USERPROFILE || '',
-    '.workbuddy/binaries/node/cli-connector-packages/node_modules/@larksuite/cli/bin/lark-cli.exe');
+  [path.join(process.env.HOME || process.env.USERPROFILE || '',
+    '.workbuddy/binaries/node/cli-connector-packages/node_modules/@larksuite/cli/bin/lark-cli.exe'),
+    path.join(process.env.HOME || process.env.USERPROFILE || '',
+      'AppData/Local/DoubaoWork/User Data/Default/.doubaowork/bin/lark-cli.exe')]
+    .find(p => { try { return fs.existsSync(p); } catch { return false; } }) || 'lark-cli';
 /** 运行时解析本人 open_id：优先 notify-channel.md 内配置（每人自填），占位/缺失时走 lark-cli whoami */
 let _selfOpenId = null;
 export function resolveSelfOpenId() {
@@ -29,14 +32,15 @@ export function resolveSelfOpenId() {
   return _selfOpenId;
 }
 
-/** 解析 notify-channel.md 配置（chat_id + webhook），解析失败抛错 */
+/** 解析 notify-channel.md 配置（chat_id + webhook）；占位/缺失不抛错，返回 null 走会话兜底 */
 export function readNotifyConfig() {
-  const md = fs.readFileSync(path.join(__dirname, '..', 'references', 'notify-channel.md'), 'utf8');
-  const chatId = (md.match(/chat_id：`([^`]+)`/) || [])[1];
-  const webhook = (md.match(/webhook 地址：`([^`]+)`/) || [])[1];
-  if (!chatId || !/^oc_/.test(chatId)) throw new Error('notify-channel.md 中 chat_id 缺失或格式不对');
+  let md = '';
+  try { md = fs.readFileSync(path.join(__dirname, '..', 'references', 'notify-channel.md'), 'utf8'); } catch { /* 缺文件走兜底 */ }
+  let chatId = (md.match(/chat_id：`([^`]+)`/) || [])[1] || null;
+  let webhook = (md.match(/webhook 地址：`([^`]+)`/) || [])[1] || null;
+  const chatOk = chatId && /^oc_[0-9a-f]+$/i.test(chatId);
   const webhookOk = webhook && /^https:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\//.test(webhook);
-  return { chatId, webhook: webhookOk ? webhook : null }; // webhook null = 会话内兜底模式
+  return { chatId: chatOk ? chatId : null, webhook: webhookOk ? webhook : null }; // webhook null = 会话内兜底模式
 }
 
 /** webhook 推送文本消息并 @本人（UTF-8 字节体），返回 {ok, resp} */
@@ -107,7 +111,7 @@ export async function requestConfirmation(opts) {
   const text = `【工时填报草稿 待确认】\n${dateHeader}\n\n——— 详细信息如下 ———\n\n${cards.join('\n\n')}${pendingNote}${extraNote ? `\n\n${extraNote}` : ''}\n\n回复「确认」= 按此提交；回复「修改 ...」= 我改完重发；未回复则保持草稿不提交。`;
 
   if (!webhook) {
-    return { confirmed: false, fallback: true, dateHeader, cards, note: 'webhook 未配置：会话内兜底模式，请人工在群里/会话确认' };
+    return { confirmed: false, fallback: true, dateHeader, cards, text, note: 'webhook 未配置：会话内兜底模式，请把 text 发到当前会话并等本人回复「确认」' };
   }
 
   // 2) 推送

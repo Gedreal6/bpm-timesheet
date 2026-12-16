@@ -132,7 +132,8 @@ async function main() {
   // 3) 确认卡（逐日暂存 → webhook 推送 → 轮询）
   const { sid } = await login();
   const r = await requestConfirmation({ sid, dates: draft, pollIntervalSec: 30, timeoutMin: 60, extraNote: leaveNote });
-  console.log('[确认] ' + JSON.stringify({ confirmed: r.confirmed, timeout: r.timeout, feedback: r.feedback }));
+  console.log('[确认] ' + JSON.stringify({ confirmed: r.confirmed, timeout: r.timeout, feedback: r.feedback, fallback: r.fallback || false }));
+  if (r.fallback) console.log(r.text);
 }
 
 main().catch(e => { console.error('[汇总] 失败:', e.message); process.exit(1); });

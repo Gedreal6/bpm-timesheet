@@ -8,7 +8,7 @@ import path from 'node:path';
 import { zlib } from './decompress-helper.mjs';
 
 const HOME = os.homedir();
-const LARK = path.join(HOME, '.workbuddy/binaries/node/cli-connector-packages/node_modules/@larksuite/cli/bin/lark-cli.exe');
+const LARK = [process.env.LARK_CLI, path.join(HOME, '.workbuddy/binaries/node/cli-connector-packages/node_modules/@larksuite/cli/bin/lark-cli.exe')].filter(Boolean).find(p => { try { return fs.existsSync(p); } catch { return false; } }) || 'lark-cli';
 const NODE = path.join(HOME, '.workbuddy/binaries/node/versions/22.23.4-6/node.exe');
 const DOUBAO_SESSIONS = path.join(HOME, 'AppData/Local/DoubaoWork/User Data/Default/.doubaowork/agent_mode/workspace/.sessions');
 const DSH_SESSIONS = path.join(HOME, '.dsh/sessions');
